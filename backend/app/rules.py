@@ -31,7 +31,7 @@ DATE_RE = re.compile(
     rf"\b(?:"
     rf"\d{{1,2}}(?:st|nd|rd|th)?\s+{MONTH}(?:\s+\d{{4}})?|"
     rf"(?:end of|early|mid)\s+{MONTH}|"
-    rf"{MONTH}\s+\d{{1,2}}(?:,?\s+\d{{4}})?|"
+    rf"{MONTH}\s+\d{{1,2}}(?!\s*-?\s*(?:pages?|screens?|products?|rounds?|revisions?|words?))(?:,?\s+\d{{4}})?|"
     rf"(?:next|this)\s+(?:week|month|{WEEKDAY})|"
     rf"by\s+{WEEKDAY}|tomorrow|"
     rf"\d{{1,2}}[/-]\d{{1,2}}(?:[/-]\d{{2,4}})?"
@@ -63,11 +63,11 @@ SUPPLY_RE = re.compile(
 URL_RE = re.compile(r"https?://\S+", re.IGNORECASE)
 
 NEGATION_RE = re.compile(
-    r"\b(?:not|no|don't|dont|do not|doesn't|does not|never|without|skip|exclude|excluding|instead of|no need for|nahi|nahin|mat|bina)\b",
+    r"\b(?:not|no|don't|dont|do not|won't|can't|shouldn't|isn't|aren't|drop|remove|doesn't|does not|never|without|skip|exclude|excluding|instead of|no need for|nahi|nahin|mat|bina)\b",
     re.IGNORECASE,
 )
 CONDITION_RE = re.compile(
-    r"\b(?:if|unless|maybe|might|perhaps|optional|depends|only when|for now|we will see|could|agar|shayad)\b",
+    r"\b(?:if|unless|maybe|might|perhaps|optional|depends|only when|for now|we will see|could|possibly|not sure|unsure|considering|(?:i|we) may|agar|shayad)\b",
     re.IGNORECASE,
 )
 
@@ -384,42 +384,133 @@ def _add_regex_items(text: str, specs: Iterable[PatternSpec], items: list[Eviden
             )
 
 
+# Words that end the reach of an earlier "no / don't". A plain comma does not,
+# so that every entry in "No blog, login or chat" is covered.
+SCOPE_BREAK_RE = re.compile(
+    r"[;:]|\b(?:but|however|actually|just|only|instead(?! of))\b|"
+    r"(?:,|\band)\s*(?=(?:i|we|please|add|build|include|make|need|want)\b)",
+    re.IGNORECASE,
+)
+TRAILING_NEGATION_RE = re.compile(
+    r"^\s*(?:(?:is|are|will be|should be|must be)\s+)?"
+    r"(?:not\b(?!\s+(?:have|include|look|use|require|sure))|no longer|isn't|aren't|nahi|nahin|mat\b|excluded|removed)",
+    re.IGNORECASE,
+)
+POLITE_REQUEST_RE = re.compile(r"\b(?:can|could|would|will) you\b", re.IGNORECASE)
+START_WORDS_RE = re.compile(r"\b(?:start(?:s|ing)?|begin(?:s|ning)?|kick[- ]?off)\b", re.IGNORECASE)
+END_WORDS_RE = re.compile(r"\b(?:deliver\w*|launch\w*|deadline|due|finish\w*|complete\w*|ready|live|by)\b", re.IGNORECASE)
+
+
+def _plain(text: str) -> str:
+    """Straighten curly apostrophes. Length is unchanged, so offsets stay valid."""
+    return text.replace("\u2019", "'").replace("\u2018", "'").replace("\u02bc", "'")
+
+
+def _read_mention(text: str, start: int, end: int) -> tuple[str | None, str | None]:
+    """Return (negation cue, uncertainty cue) for one mention of a requirement."""
+    text = _plain(text)
+    left, right = _sentence_bounds(text, start)
+    sentence = text[left:right]
+    before = SCOPE_BREAK_RE.split(text[left:start])[-1]
+    before = re.sub(r"\bnot (?:sure|only)\b", "", before, flags=re.IGNORECASE)
+    negation = NEGATION_RE.search(before) or TRAILING_NEGATION_RE.search(text[end:right])
+
+    wording = POLITE_REQUEST_RE.sub("", sentence)
+    condition = CONDITION_RE.search(wording)
+    uncertain = condition.group(0) if condition else None
+    if not uncertain and sentence.rstrip().endswith("?") and not POLITE_REQUEST_RE.search(sentence):
+        uncertain = "?"
+    return (negation.group(0).strip() if negation else None), uncertain
+
+
+def _add_changed_mentions(text: str, items: list[EvidenceItem]) -> None:
+    """Keep a later mention when it says something different from the first one."""
+    for spec in TOP_SPECS + FEATURE_SPECS:
+        seen: set[tuple[bool, bool]] = set()
+        for match in spec.regex.finditer(text):
+            negation, uncertain = _read_mention(text, match.start(), match.end())
+            state = (bool(negation), bool(uncertain))
+            if seen and state not in seen:
+                items.append(
+                    _item(index=len(items) + 1, key=spec.key, label=spec.label, kind=spec.kind,
+                          quote=match.group(0), start=match.start(), end=match.end())
+                )
+            seen.add(state)
+
+
+def _separate_start_dates(text: str, items: list[EvidenceItem]) -> None:
+    """A date introduced by "start" or "begin" is not the delivery deadline."""
+    previous_end = 0
+    for item in sorted((i for i in items if i.key == "deadline" and i.kind == "number"), key=lambda i: i.start):
+        left = max(_sentence_bounds(text, item.start)[0], previous_end)
+        lead = text[left:item.start]
+        last_start = max((m.end() for m in START_WORDS_RE.finditer(lead)), default=-1)
+        last_end = max((m.end() for m in END_WORDS_RE.finditer(lead)), default=-1)
+        if last_start > last_end:
+            item.key, item.label = "start_date", f"Start date: {item.quote}"
+        previous_end = item.end
+
+
+def _date_parts(value: str) -> tuple[int, int, str] | None:
+    """(day, month, year) for an exact date, or None if it cannot be read safely."""
+    value = value.casefold()
+    numeric = re.fullmatch(r"(\d{1,2})[/-](\d{1,2})(?:[/-](\d{2,4}))?", value)
+    if numeric:
+        day, month = int(numeric[1]), int(numeric[2])
+        # Both numbers up to 12 could be day/month or month/day.
+        if day <= 12 or month > 12:
+            return None
+        return day, month, numeric[3][-2:] if numeric[3] else ""
+    months = "jan feb mar apr may jun jul aug sep oct nov dec".split()
+    day = re.search(r"\b(\d{1,2})(?:st|nd|rd|th)?\b", value)
+    month = re.search(rf"\b({'|'.join(months)})[a-z]*", value)
+    year = re.search(r"\b\d{4}\b", value)
+    if not (day and month):
+        return None
+    return int(day[1]), months.index(month[1]) + 1, year[0][-2:] if year else ""
+
+
+def _distinct_values(key: str, group: list[EvidenceItem]) -> int:
+    if key not in {"deadline", "start_date"}:
+        return len({_normalize_value(i.quote or "") for i in group})
+    parsed = [_date_parts(i.quote or "") for i in group]
+    exact = {p[:2] for p in parsed if p}
+    years = {p[2] for p in parsed if p and p[2]}
+    other = {_normalize_value(i.quote or "") for i, p in zip(group, parsed) if not p}
+    return len(exact) + len(other) + max(len(years) - 1, 0)
+
+
 def _apply_interpretation_gates(text: str, items: list[EvidenceItem]) -> None:
     numeric_groups: dict[str, list[EvidenceItem]] = {}
+    mentions: dict[str, list[tuple[EvidenceItem, bool, bool]]] = {}
     for item in items:
         if item.kind == "vague" or not item.quote or item.start is None:
             continue
         sentence_start, sentence_end = _sentence_bounds(text, item.start)
-        clause_start, clause_end = _clause_bounds(text, item.start, sentence_start, sentence_end)
         sentence = text[sentence_start:sentence_end]
-        clause = text[clause_start:clause_end]
-        before_quote = text[clause_start:item.start]
-        after_quote = text[item.end or item.start:clause_end]
-
-        negation = NEGATION_RE.search(before_quote)
-        if not negation:
-            # Cues following the phrase can still govern it, e.g. "payment gateway nahi chahiye".
-            trailing = re.search(r"\b(?:nahi|nahin|mat|not|wanted|want)\b", after_quote, re.I)
-            negation = trailing
-        condition = CONDITION_RE.search(sentence)
+        negation, condition = _read_mention(text, item.start, item.end or item.start)
+        if item.kind in {"deliverable", "feature"} and item.key:
+            mentions.setdefault(item.key, []).append((item, bool(negation), bool(condition)))
 
         if negation and item.kind in {"deliverable", "feature"}:
-            cue = negation.group(0)
+            cue = negation
             item.status = Status.unclear
             item.flags.append(
                 ReviewFlag(
                     type="negation",
                     message=(
                         f'The phrase is near the negation cue “{cue}” in the same clause: '
-                        f'“{clause.strip()}”. The intended polarity needs human review.'
+                        f'“{sentence.strip()}”. The intended polarity needs human review.'
                     ),
                 )
             )
-            item.suggested_reading = Polarity.excluded
+            # A rejected item is never left as "required"; a hedged rejection stays undecided.
+            item.polarity = Polarity.undecided if condition else Polarity.excluded
+            item.suggested_reading = None if condition else Polarity.excluded
             item.questions.append(
                 _make_question(
                     f"negation-{item.id}",
-                    f'Should “{item.label}” be excluded? Your request says “{clause.strip()}”.',
+                    f'Should “{item.label}” be excluded? Your request says “{sentence.strip()}”.',
                     "The wording may mean this item is not wanted.",
                     "Excluded",
                     3,
@@ -428,17 +519,17 @@ def _apply_interpretation_gates(text: str, items: list[EvidenceItem]) -> None:
 
         if condition:
             item.status = Status.unclear
-            item.condition = condition.group(0)
+            item.condition = condition
             item.flags.append(
                 ReviewFlag(
                     type="condition",
-                    message=f'Conditional or hedged wording (“{condition.group(0)}”): “{sentence.strip()}”.',
+                    message=f'Conditional or hedged wording (“{condition}”): “{sentence.strip()}”.',
                 )
             )
             item.questions.append(
                 _make_question(
                     f"condition-{item.id}",
-                    f'Is “{item.label}” definitely in scope, or only “{condition.group(0)}…”?',
+                    f'Is “{item.label}” definitely in scope, or is it still undecided?',
                     "Hedged wording cannot be planned as a firm requirement.",
                     "Client to decide",
                     2,
@@ -448,9 +539,22 @@ def _apply_interpretation_gates(text: str, items: list[EvidenceItem]) -> None:
         if item.kind == "number" and item.key:
             numeric_groups.setdefault(item.key, []).append(item)
 
+    for key, found in mentions.items():
+        if len({(negated, hedged) for _, negated, hedged in found}) < 2:
+            continue
+        for item, _, _ in found:
+            item.group_id = key
+            item.suggested_reading = None  # the reviewer must pick one mention
+            item.flags.append(
+                ReviewFlag(type="conflict", message=f"The request says different things about “{item.label}”.")
+            )
+            item.questions.append(
+                _make_question(f"conflict-{key}", f"Do you want “{item.label}” included or not?",
+                               "The request says different things about it.", "Client to choose", 3)
+            )
+
     for key, group in numeric_groups.items():
-        values = {_normalize_value(item.quote or "") for item in group}
-        if len(values) > 1:
+        if _distinct_values(key, group) > 1:
             quoted_values = [f'“{item.quote}”' for item in group]
             joined = " vs ".join(quoted_values)
             for item in group:
@@ -527,7 +631,8 @@ def _add_missing_items(text: str, project_type: ProjectType, items: list[Evidenc
         checklist.extend(EXTRA_STORE_CHECKS)
 
     for key, label, regex, question, why, default, priority in checklist:
-        already_detected = bool(regex.search(text))
+        # A start date must not count as the deadline, so rely on the detected items.
+        already_detected = key != "deadline" and bool(regex.search(text))
         already_keyed = any(item.key == key and item.kind == "number" for item in items)
         if key == "features":
             already_detected = already_detected or any(item.kind == "feature" for item in items)
@@ -597,7 +702,9 @@ def analyse_request(text: str, selected_type: ProjectType) -> tuple[ProjectType,
 
     _add_regex_items(text, TOP_SPECS, items)
     _add_regex_items(text, FEATURE_SPECS, items)
+    _add_changed_mentions(text, items)
     _add_regex_items(text, NUMBER_SPECS, items)
+    _separate_start_dates(text, items)
     _add_vague_items(text, items)
     _apply_interpretation_gates(text, items)
     _add_missing_items(text, project_type, items)
